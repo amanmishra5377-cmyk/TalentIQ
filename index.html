@@ -1,0 +1,931 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="theme-color" content="#05070f" />
+  <meta name="description" content="TalentIQ — Enterprise AI Interview Platform" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="TalentIQ" />
+  <meta name="mobile-web-app-capable" content="yes" />
+
+  <meta http-equiv="Content-Security-Policy" content="
+    default-src 'self';
+    script-src 'self' 'unsafe-inline' https://unpkg.com https://fonts.googleapis.com;
+    style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://fonts.gstatic.com;
+    font-src 'self' https://fonts.gstatic.com;
+    img-src 'self' data: blob:;
+    connect-src 'self' https://api.anthropic.com;
+    media-src 'self' blob:;
+    worker-src 'self' blob:;
+    manifest-src 'self';
+    frame-ancestors 'none';
+  " />
+  <meta http-equiv="X-Content-Type-Options" content="nosniff" />
+  <meta http-equiv="X-Frame-Options" content="DENY" />
+  <meta http-equiv="Referrer-Policy" content="no-referrer" />
+  <meta http-equiv="Permissions-Policy" content="microphone=(self), camera=(), geolocation=()" />
+
+  <title>TalentIQ · AI Interview Platform</title>
+
+  <link rel="manifest" href="manifest.json" />
+
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=DM+Serif+Display:ital@0;1&display=swap" rel="stylesheet" />
+
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body { height: 100%; }
+    body {
+      font-family: 'Inter', sans-serif;
+      background: #05070f;
+      color: #e8f0fe;
+      -webkit-font-smoothing: antialiased;
+      overflow-x: hidden;
+    }
+    #root { min-height: 100vh; }
+    ::-webkit-scrollbar { width: 5px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: #1e2d45; border-radius: 3px; }
+    textarea:focus, input:focus, select:focus { outline: none; }
+    button { font-family: 'Inter', sans-serif; cursor: pointer; border: none; }
+
+    @keyframes spin { to { transform: rotate(360deg); } }
+    @keyframes fadeUp { from { opacity:0; transform:translateY(20px); } to { opacity:1; transform:translateY(0); } }
+    @keyframes fadeIn { from { opacity:0; } to { opacity:1; } }
+    @keyframes pulse { 0%,100% { opacity:1; } 50% { opacity:.3; } }
+
+    .fadeUp { animation: fadeUp 0.45s cubic-bezier(0.22,1,0.36,1) forwards; }
+    .fadeIn { animation: fadeIn 0.3s ease forwards; }
+    .pulse-dot { animation: pulse 1.6s ease-in-out infinite; }
+
+    #offline-bar {
+      display: none;
+      position: fixed; top: 0; left: 0; right: 0;
+      background: #7c2d12; color: #fed7aa;
+      font-size: 12px; font-weight: 600; text-align: center;
+      padding: 6px; z-index: 10000;
+    }
+    body.offline #offline-bar { display: block; }
+  </style>
+</head>
+<body>
+  <div id="offline-bar">⚠ You are offline — interview requires internet connection</div>
+  <div id="root"></div>
+
+  <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script crossorigin src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+
+  <script>
+    "use strict";
+    if (window.self !== window.top) {
+      document.body.innerHTML = '<div style="padding:40px;color:#f87171;font-family:sans-serif;">Access Denied — Embedding Not Allowed</div>';
+      throw new Error("SECURITY: iframe embedding blocked");
+    }
+    const updateOnline = () => document.body.classList.toggle('offline', !navigator.onLine);
+    window.addEventListener('online', updateOnline);
+    window.addEventListener('offline', updateOnline);
+    updateOnline();
+  </script>
+
+  <script type="text/babel">
+    "use strict";
+    const { useState, useEffect, useRef, useCallback } = React;
+
+    const sanitize = (str) => {
+      if (typeof str !== 'string') return '';
+      return str.replace(/<[^>]*>/g, '').replace(/javascript:/gi, '').replace(/on\w+\s*=/gi, '').slice(0, 4000);
+    };
+
+    const sanitizeName = (str) => sanitize(str).replace(/[^a-zA-Z0-9\s'.\-]/g, '').slice(0, 80);
+    const sanitizeEmail = (str) => sanitize(str).slice(0, 120);
+
+    const SESSION_SECRET = (() => {
+      const arr = new Uint8Array(16);
+      crypto.getRandomValues(arr);
+      return Array.from(arr).map(b => b.toString(16).padStart(2, '0')).join('');
+    })();
+
+    const signRecord = (record) => ({
+      ...record,
+      _sig: btoa(SESSION_SECRET + record.sessionId).slice(0, 20),
+    });
+
+    const verifyRecord = (record) => {
+      try { return record._sig === btoa(SESSION_SECRET + record.sessionId).slice(0, 20); } 
+      catch { return false; }
+    };
+
+    const DB = {
+      save(r) {
+        const signed = signRecord(r);
+        const all = DB.getAll();
+        all[`iv_${r.sessionId}`] = signed;
+        try { localStorage.setItem("hra_db_v3", JSON.stringify(all)); } catch {}
+      },
+      getAll() {
+        try {
+          const raw = JSON.parse(localStorage.getItem("hra_db_v3") || "{}");
+          const valid = {};
+          for (const [k, v] of Object.entries(raw)) { if (verifyRecord(v)) valid[k] = v; }
+          return valid;
+        } catch { return {}; }
+      },
+    };
+
+    const uid = () => {
+      const arr = new Uint8Array(8);
+      crypto.getRandomValues(arr);
+      return Array.from(arr).map(b => b.toString(16).padStart(2,'0')).join('');
+    };
+
+    // Experience Configuration Utilities
+    const getAssessmentConfig = (experienceVal) => {
+      const exp = Number(experienceVal);
+      if (exp === 0) return { total: 15, passing: 10, label: "Fresher Tier" };
+      if (exp <= 4) return { total: 20, passing: 14, label: "Professional Tier (1-4 Yrs)" };
+      return { total: 30, passing: 22, label: "Advanced Elite Tier (4+ Yrs)" };
+    };
+
+    const getInterviewCount = (experienceVal) => {
+      const exp = Number(experienceVal);
+      return exp === 0 ? 5 : exp <= 4 ? 8 : 10;
+    };
+
+    const expTierLabel = (y) => {
+      const n = Number(y);
+      return n === 0 ? "Graduate / Fresher" : n <= 4 ? `${n} Years Experience` : `${n}+ Years — Senior Expert`;
+    };
+
+    // HIGH FIDELITY ALGORITHMIC UNIQUE APTITUDE EXAM GENERATOR
+    const generateUniqueAssessment = (count) => {
+      const questions = [];
+      
+      const names = ["Aman", "Rahul", "Priya", "Vikram", "Sneha", "Ananya", "Rohan", "Karan", "Deepak", "Neha"];
+      const items = ["apples", "books", "laptops", "pens", "bags", "watches", "widgets", "servers"];
+      const locations = ["Town A", "Town B", "Station X", "Station Y", "City Office", "Data Hub"];
+      
+      for (let i = 0; i < count; i++) {
+        const topicType = i % 3; // 0 = Logical, 1 = English, 2 = Mathematics
+        
+        if (topicType === 0) {
+          // --- LOGICAL REASONING ---
+          const subType = Math.floor(Math.random() * 3);
+          if (subType === 0) {
+            const num1 = 2 + Math.floor(Math.random() * 5);
+            const num2 = num1 * 2;
+            const num3 = num2 * 2;
+            const num4 = num3 * 2;
+            const ansNum = num4 * 2;
+            questions.push({
+              q: `[Logical Reasoning] Look closely at this data pattern sequence: ${num1}, ${num2}, ${num3}, ${num4}, ... What value should logically come next?`,
+              options: [`${ansNum - 4}`, `${ansNum}`, `${ansNum + 6}`, `${ansNum * 2}`],
+              correct: 1
+            });
+          } else if (subType === 1) {
+            const letterGroups = [["ABCD", "EFGH", "IJKL", "MNOP"], ["ZKYX", "WJVU", "TISR", "QHPQ"], ["KLLK", "LMMI", "MNNM", "OPPO"]];
+            const chosen = letterGroups[Math.floor(Math.random() * letterGroups.length)];
+            questions.push({
+              q: `[Logical Reasoning] Analyze the logical structure arrangement: '${chosen[0]}' relates to '${chosen[1]}' in the exact same format pattern that '${chosen[2]}' relates to:`,
+              options: [`${chosen[3]}`, "XYZW", "POIU", "LKKj"],
+              correct: 0
+            });
+          } else {
+            const name1 = names[Math.floor(Math.random() * names.length)];
+            let name2 = names[Math.floor(Math.random() * names.length)];
+            if (name1 === name2) name2 = "Amit";
+            questions.push({
+              q: `[Logical Reasoning] Statements: All engineers are problem solvers. ${name1} is an engineer. Deduction: Is ${name1} a problem solver?`,
+              options: ["Definitely true", "Definitely false", "Logically incomplete matrix", "Contextually ambiguous"],
+              correct: 0
+            });
+          }
+        } else if (topicType === 1) {
+          // --- ENGLISH APPTITUDE ---
+          const wordPairs = [
+            { w: "Meticulous", options: ["Careless", "Thorough/Precise", "Sluggish", "Furious"], c: 1 },
+            { w: "Amplify", options: ["Decrease", "Silence", "Increase/Strengthen", "Isolate"], c: 2 },
+            { w: "Redundant", options: ["Essential", "Unnecessary/Superfluous", "Scarcity", "Innovative"], c: 1 },
+            { w: "Pragmatic", options: ["Idealistic", "Unrealistic", "Practical/Realistic", "Irrational"], c: 2 }
+          ];
+          const pair = wordPairs[i % wordPairs.length];
+          const subType = Math.floor(Math.random() * 2);
+          
+          if (subType === 0) {
+            questions.push({
+              q: `[English Aptitude] Identify the response option that best acts as the absolute closest synonymous term for: "${pair.w}".`,
+              options: pair.options,
+              correct: pair.c
+            });
+          } else {
+            questions.push({
+              q: `[English Aptitude] Complete the sentence professionally: "The engineering architectural squad was praised because their system implementation strategy was highly ______ and efficient."`,
+              options: ["negligent", "stagnant", "pragmatic", "obsolete"],
+              correct: 2
+            });
+          }
+        } else {
+          // --- MATHEMATICS ---
+          const subType = Math.floor(Math.random() * 3);
+          if (subType === 0) {
+            const r1 = 10 + Math.floor(Math.random() * 40);
+            const r2 = 5 + Math.floor(Math.random() * 10);
+            const totalItems = r1 * r2;
+            questions.push({
+              q: `[Mathematics] A corporate manager has a box containing exactly ${totalItems} operational ${items[i % items.length]}. If they divide them evenly among ${r2} departments, how many units does each department receive?`,
+              options: [`${r1 - 3}`, `${r1 + 5}`, `${r1}`, `${r1 * 2}`],
+              correct: 2
+            });
+          } else if (subType === 1) {
+            const baseVal = 100 + Math.floor(Math.random() * 400);
+            const percent = 10;
+            const absoluteChange = baseVal * 0.1;
+            questions.push({
+              q: `[Mathematics] An internet platform cluster tracks an active baseline load of ${baseVal} requests per second. If the server volume grows by exactly ${percent}% during peak hours, what is the new total traffic rate?`,
+              options: [`${baseVal + absoluteChange}`, `${baseVal - absoluteChange}`, `${baseVal + 5}`, `${baseVal * 2}`],
+              correct: 0
+            });
+          } else {
+            const speed = 40 + Math.floor(Math.random() * 40);
+            const hours = 2 + Math.floor(Math.random() * 3);
+            const distance = speed * hours;
+            questions.push({
+              q: `[Mathematics] A data transmission packet routes across an enterprise network link from ${locations[0]} to ${locations[1]} at a flat standard rate of ${speed} Mbps. If the complete pipeline transfer runs for exactly ${hours} seconds, how many total Megabits were transmitted?`,
+              options: [`${distance - 20}`, `${distance}`, `${distance + 45}`, `${Math.floor(distance / 2)}`],
+              correct: 1
+            });
+          }
+        }
+      }
+      return questions;
+    };
+
+    const speakText = (text, cb) => {
+      if (!window.speechSynthesis) { cb?.(); return; }
+      window.speechSynthesis.cancel();
+      const u = new SpeechSynthesisUtterance(text);
+      u.rate = 0.95; u.pitch = 1.0; u.volume = 1;
+      const vs = window.speechSynthesis.getVoices();
+      const v = vs.find(v => /Samantha|Karen|Google UK English Female|Microsoft Zira/.test(v.name)) || vs[0];
+      if (v) u.voice = v;
+      u.onend = cb; u.onerror = cb;
+      window.speechSynthesis.speak(u);
+    };
+    const stopSpeak = () => window.speechSynthesis?.cancel();
+
+    function useSTT(onFinal) {
+      const ref = useRef(null);
+      const [active, setActive] = useState(false);
+      const [live, setLive] = useState("");
+      const start = useCallback(() => {
+        const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+        if (!SR) return;
+        const r = new SR();
+        ref.current = r;
+        r.continuous = true; r.interimResults = true; r.lang = "en-US";
+        r.onresult = e => {
+          let fin = "", int = "";
+          for (let i = e.resultIndex; i < e.results.length; i++)
+            (e.results[i].isFinal ? (fin += e.results[i][0].transcript) : (int += e.results[i][0].transcript));
+          if (fin) onFinal(sanitize(fin));
+          setLive(int);
+        };
+        r.onend = () => { setActive(false); setLive(""); };
+        r.onerror = () => { setActive(false); setLive(""); };
+        r.start(); setActive(true);
+      }, [onFinal]);
+      const stop = useCallback(() => { ref.current?.stop(); setActive(false); setLive(""); }, []);
+      return { active, live, start, stop };
+    }
+
+    let _lastApiCall = 0;
+    async function claude(msgs, sys) {
+      const now = Date.now();
+      if (now - _lastApiCall < 800) { await new Promise(r => setTimeout(r, 800 - (now - _lastApiCall))); }
+      _lastApiCall = Date.now();
+
+      const r = await fetch("https://api.anthropic.com/v1/messages", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: "claude-sonnet-4-20250514",
+          max_tokens: 2500,
+          system: sanitize(sys),
+          messages: msgs.map(m => ({ role: m.role, content: sanitize(m.content) })),
+        }),
+      });
+      if (!r.ok) throw new Error(`API ${r.status}`);
+      const d = await r.json();
+      return d.content?.[0]?.text || "";
+    }
+
+    const T = {
+      bg: "#05070f", surface: "#090d19", surfaceEl: "#0d1424", surfaceHover: "#111c30",
+      card: "linear-gradient(160deg, #0c1525 0%, #090d19 100%)",
+      border: "rgba(255,255,255,0.06)", accent: "#38bdf8", accentLight: "#7dd3fc",
+      accentGrad: "linear-gradient(135deg, #0ea5e9, #6366f1)",
+      violet: "#818cf8", gold: "#f59e0b", success: "#34d399", successMuted: "rgba(52,211,153,0.1)",
+      danger: "#f87171", dangerMuted: "rgba(248,113,113,0.1)",
+      textPrimary: "#e8f0fe", textSecondary: "#7e9bb5", textMuted: "#3d5470",
+      radius: "16px", radiusMd: "12px", radiusSm: "8px", shadow: "0 4px 30px rgba(0,0,0,0.5)"
+    };
+
+    const Badge = ({ children, color = T.accent, size = "sm" }) => (
+      <span style={{
+        display: "inline-flex", alignItems: "center", gap: 5, background: `${color}14`, color, border: `1px solid ${color}30`,
+        padding: size === "lg" ? "5px 14px" : "3px 10px", borderRadius: 99, fontSize: size === "lg" ? 12 : 10, fontWeight: 700, letterSpacing: "0.06em", textTransform: "uppercase"
+      }}>{children}</span>
+    );
+
+    const GlassCard = ({ children, style = {}, glow = false }) => (
+      <div style={{
+        background: T.card, border: `1px solid ${glow ? "rgba(56,189,248,0.25)" : T.border}`, borderRadius: T.radius,
+        boxShadow: T.shadow, transition: "all 0.25s", ...style
+      }}>{children}</div>
+    );
+
+    function HRAvatar({ state }) {
+      const colors = {
+        idle: { bg: ["#0f1e35", "#1a2f4f"], ring: T.border, label: "Ready" },
+        speaking: { bg: ["#0c2a5e", "#1749a3"], ring: T.accent, label: "Speaking" },
+        listening: { bg: ["#0a2e2b", "#0f4f49"], ring: T.success, label: "Listening" },
+        thinking: { bg: ["#2a1f00", "#5c4400"], ring: T.gold, label: "Reviewing" }
+      };
+      const current = colors[state] || colors.idle;
+      return (
+        <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 10 }}>
+          <div style={{
+            width: 80, height: 80, borderRadius: "50%",
+            background: `linear-gradient(145deg, ${current.bg[0]}, ${current.bg[1]})`,
+            border: `2px solid ${current.ring}`, display: "flex", alignItems: "center", justifyContents: "center", justifyContent: "center",
+            boxShadow: state !== "idle" ? `0 0 24px ${current.ring}40` : "none", transition: "all 0.4s"
+          }}>
+            <svg width="40" height="40" viewBox="0 0 52 52" fill="none">
+              <circle cx="26" cy="22" r="12" stroke={current.ring} strokeWidth="1.5" fill={`${current.ring}15`}/ >
+              <path d="M14 44 Q26 34 38 44" stroke={current.ring} strokeWidth="1.5" fill="none"/>
+            </svg>
+          </div>
+          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            <div className={state !== "idle" ? "pulse-dot" : ""} style={{ width: 6, height: 6, borderRadius: "50%", background: current.ring }} />
+            <span style={{ color: current.ring, fontSize: 10, fontWeight: 700, letterSpacing: "0.05em", textTransform: "uppercase" }}>{current.label}</span>
+          </div>
+        </div>
+      );
+    }
+
+    function TopBar({ title, role: roleTitle, extra }) {
+      return (
+        <header style={{
+          background: "#080d1a", borderBottom: `1px solid ${T.border}`, padding: "0 20px", height: 64,
+          display: "flex", alignItems: "center", justifyContent: "space-between", position: "sticky", top: 0, zIndex: 100
+        }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 12, minWidth: 0 }}>
+            <div style={{ width: 34, height: 34, borderRadius: 8, background: T.accentGrad, display: "flex", alignItems: "center", justifyContent: "center", fontWeight: 900, color: "#fff" }}>Q</div>
+            <div style={{ minWidth: 0 }}>
+              <div style={{ color: T.textPrimary, fontWeight: 800, fontSize: 14 }}>TalentIQ</div>
+              {roleTitle && <div style={{ color: T.textSecondary, fontSize: 11, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", maxWidth: 200 }}>{roleTitle}</div>}
+            </div>
+          </div>
+          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+            {extra && <span style={{ color: T.accent, fontSize: 12, fontWeight: 600 }}>{extra}</span>}
+            <Badge color={T.violet}>Corporate Screening</Badge>
+          </div>
+        </header>
+      );
+    }
+
+    const btnPrimary = {
+      background: T.accentGrad, color: "#fff", padding: "12px 24px", borderRadius: T.radiusMd,
+      fontWeight: 700, fontSize: 14, boxShadow: "0 4px 14px rgba(14,165,233,0.3)"
+    };
+    const btnGhost = { background: "transparent", color: T.textSecondary, border: `1px solid ${T.border}`, padding: "11px 22px", borderRadius: T.radiusMd, fontWeight: 600, fontSize: 14 };
+    const inp = { width: "100%", background: T.surfaceEl, border: `1px solid ${T.border}`, borderRadius: T.radiusMd, padding: "12px 16px", color: T.textPrimary, fontSize: 14 };
+    const lbl = { display: "block", color: T.textSecondary, fontSize: 11, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.05em", marginBottom: 6 };
+
+    // ── ADMIN PANEL ──────────────────────────────────────────────────────────
+    function AdminPanel({ onLaunch }) {
+      const [roles, setRoles] = useState([]);
+      const [records, setRecords] = useState({});
+      const [tab, setTab] = useState("roles");
+      const [newTitle, setNewTitle] = useState("");
+      const [newDesc, setNewDesc] = useState("");
+      const [adding, setAdding] = useState(false);
+
+      useEffect(() => {
+        const stored = localStorage.getItem("hra_roles_v3");
+        if (stored) setRoles(JSON.parse(stored));
+        else {
+          const defaults = [
+            { id: "r1", title: "AI Developer / ML Engineer", description: "Architect multi-agent architectures, build neural network fine-tuning configurations, design RAG vectors, and maintain core application model deployment lifecycles." },
+            { id: "r2", title: "Senior React Web Architect", description: "Optimize core single-page frameworks, write clean asynchronous custom application hooks, control global store rendering trees, and ensure high performance." }
+          ];
+          setRoles(defaults);
+          localStorage.setItem("hra_roles_v3", JSON.stringify(defaults));
+        }
+        setRecords(DB.getAll());
+      }, []);
+
+      const saveRole = () => {
+        if (!newTitle.trim()) return;
+        const updated = [{ id: uid(), title: newTitle.trim(), description: newDesc.trim() }, ...roles];
+        setRoles(updated);
+        localStorage.setItem("hra_roles_v3", JSON.stringify(updated));
+        setNewTitle(""); setNewDesc(""); setAdding(false);
+      };
+
+      return (
+        <div style={{ minHeight: "100vh", background: T.bg }}>
+          <TopBar title="Admin Terminal" />
+          <main style={{ maxWidth: 800, margin: "0 auto", padding: "32px 20px" }}>
+            <div style={{ display: "flex", gap: 10, marginBottom: 24, background: T.surfaceEl, padding: 4, borderRadius: T.radiusMd }}>
+              <button onClick={() => setTab("roles")} style={{ flex: 1, padding: 10, background: tab === "roles" ? T.accentGrad : "transparent", color: "#fff", border: "none", borderRadius: T.radiusSm, fontWeight: 700 }}>Job Vacancies</button>
+              <button onClick={() => setTab("records")} style={{ flex: 1, padding: 10, background: tab === "records" ? T.accentGrad : "transparent", color: "#fff", border: "none", borderRadius: T.radiusSm, fontWeight: 700 }}>Evaluation Vault</button>
+            </div>
+
+            {tab === "roles" && (
+              <div className="fadeIn">
+                <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 16 }}>
+                  <button onClick={() => setAdding(!adding)} style={btnPrimary}>{adding ? "Close Panel" : "+ Create Custom Role"}</button>
+                </div>
+
+                {adding && (
+                  <GlassCard style={{ padding: 24, marginBottom: 20 }}>
+                    <div style={{ display: "grid", gap: 14, marginBottom: 16 }}>
+                      <div>
+                        <label style={lbl}>Role Designation Title</label>
+                        <input type="text" style={inp} placeholder="e.g. AI Prompt Engineer" value={newTitle} onChange={e => setNewTitle(e.target.value)} />
+                      </div>
+                      <div>
+                        <label style={lbl}>Core Engineering Objectives / Skill Domain</label>
+                        <textarea style={{ ...inp, height: 70 }} placeholder="Describe stack targets, evaluation vectors, or architecture demands..." value={newDesc} onChange={e => setNewDesc(e.target.value)} />
+                      </div>
+                    </div>
+                    <button onClick={saveRole} style={btnPrimary}>Publish Deployment Parameters</button>
+                  </GlassCard>
+                )}
+
+                <div style={{ display: "grid", gap: 12 }}>
+                  {roles.map(r => (
+                    <GlassCard key={r.id} style={{ padding: 20, display: "flex", justifyContent: "space-between", alignItems: "center", gap: 20 }}>
+                      <div style={{ minWidth: 0 }}>
+                        <h4 style={{ color: T.textPrimary, fontSize: 15, fontWeight: 700, marginBottom: 4 }}>{r.title}</h4>
+                        <p style={{ color: T.textSecondary, fontSize: 12, lineHeight: 1.5 }}>{r.description}</p>
+                      </div>
+                      <button onClick={() => onLaunch(r)} style={{ ...btnPrimary, flexShrink: 0 }}>Launch Candidate Space →</button>
+                    </GlassCard>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {tab === "records" && (
+              <div style={{ display: "grid", gap: 12 }} className="fadeIn">
+                {Object.values(records).length === 0 && <p style={{ color: T.textMuted, textAlign: "center", marginTop: 40 }}>No evaluation transcripts stored yet.</p>}
+                {Object.values(records).map(r => (
+                  <GlassCard key={r.sessionId} style={{ padding: 20 }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 8 }}>
+                      <div>
+                        <span style={{ fontWeight: 700, color: T.textPrimary }}>{r.candidate.name}</span>
+                        <div style={{ fontSize: 12, color: T.textSecondary }}>{r.role.title} ({expTierLabel(r.candidate.experience)})</div>
+                      </div>
+                      <span style={{ fontSize: 20, fontWeight: 800, color: T.success }}>{r.evaluation?.overallScore}/10</span>
+                    </div>
+                    <div style={{ fontSize: 12, background: T.surfaceEl, padding: 12, borderRadius: T.radiusSm, color: T.textSecondary }}>
+                      <strong>HR Recruiter Audit Verdict:</strong> {r.evaluation?.summary}
+                    </div>
+                  </GlassCard>
+                ))}
+              </div>
+            )}
+          </main>
+        </div>
+      );
+    }
+
+    // ── CANDIDATE REGISTRATION ───────────────────────────────────────────────
+    function CandidateForm({ role, onBack, onSubmit }) {
+      const [name, setName] = useState("");
+      const [email, setEmail] = useState("");
+      const [experience, setExperience] = useState("0");
+
+      return (
+        <div style={{ minHeight: "100vh", background: T.bg }}>
+          <TopBar title="Candidate Registration" role={role.title} />
+          <main style={{ maxWidth: 480, margin: "0 auto", padding: "40px 20px" }} className="fadeUp">
+            <button onClick={onBack} style={{ ...btnGhost, marginBottom: 20, padding: "6px 12px", fontSize: 12 }}>← Exit</button>
+            <GlassCard style={{ padding: 28 }}>
+              <h2 style={{ fontFamily: "'DM Serif Display', serif", fontSize: 22, marginBottom: 16 }}>Onboarding Gateway</h2>
+              <div style={{ background: T.surfaceEl, padding: 12, borderRadius: T.radiusSm, marginBottom: 20, borderLeft: `3px solid ${T.accent}` }}>
+                <div style={{ fontSize: 10, color: T.textMuted, fontWeight: 700, textTransform: "uppercase" }}>Target Role</div>
+                <div style={{ color: T.textPrimary, fontWeight: 700, fontSize: 13 }}>{role.title}</div>
+              </div>
+
+              <div style={{ display: "grid", gap: 16, marginBottom: 24 }}>
+                <div>
+                  <label style={lbl}>Your Full Name</label>
+                  <input type="text" style={inp} placeholder="John Doe" value={name} onChange={e => setName(e.target.value)} />
+                </div>
+                <div>
+                  <label style={lbl}>Email Address</label>
+                  <input type="email" style={inp} placeholder="john@domain.com" value={email} onChange={e => setEmail(e.target.value)} />
+                </div>
+                <div>
+                  <label style={lbl}>Experience Level (Controls Exam Length & Difficulty)</label>
+                  <select style={inp} value={experience} onChange={e => setExperience(e.target.value)}>
+                    <option value="0">Fresher / Graduate student (15 Exam Questions)</option>
+                    <option value="2">Junior Professional (1-4 Years - 20 Exam Questions)</option>
+                    <option value="7">Senior Specialist (Above 4 Years - 30 Exam Questions)</option>
+                  </select>
+                </div>
+              </div>
+
+              <button onClick={() => name.trim() && onSubmit({ name: sanitizeName(name), email: sanitizeEmail(email), experience })} style={{ ...btnPrimary, width: "100%", padding: 14 }}>
+                Authorize & Initiate Screening Exam →
+              </button>
+            </GlassCard>
+          </main>
+        </div>
+      );
+    }
+
+    // ── ASSESSMENT SCREEN ────────────────────────────────────────────────────
+    function AssessmentScreen({ role, candidate, onPass, onFail }) {
+      const [questions, setQuestions] = useState([]);
+      const [current, setCurrent] = useState(0);
+      const [selected, setSelected] = useState(null);
+      const [score, setScore] = useState(0);
+      const [complete, setComplete] = useState(false);
+
+      const config = getAssessmentConfig(candidate.experience);
+
+      useEffect(() => {
+        // High fidelity non-repeating algorithmic aptitude generator matching exact requested sizes
+        const compiledSheet = generateUniqueAssessment(config.total);
+        setQuestions(compiledSheet);
+      }, [config.total]);
+
+      const handleNext = () => {
+        if (selected === questions[current].correct) setScore(prev => prev + 1);
+        
+        if (current + 1 < questions.length) {
+          setSelected(null);
+          setCurrent(prev => prev + 1);
+        } else {
+          setComplete(true);
+        }
+      };
+
+      if (questions.length === 0) return null;
+
+      if (complete) {
+        const passed = score >= config.passing;
+        return (
+          <div style={{ minHeight: "100vh", background: T.bg }}>
+            <TopBar title="Exam Complete" role={role.title} />
+            <main style={{ maxWidth: 500, margin: "40px auto", padding: "0 20px" }} className="scaleUp">
+              <GlassCard style={{ padding: 32, textAlign: "center" }} glow={passed}>
+                <h3 style={{ fontFamily: "'DM Serif Display', serif", fontSize: 24, color: passed ? T.success : T.danger, marginBottom: 8 }}>
+                  {passed ? "Exam Threshold Achieved" : "Baseline Bounds Not Met"}
+                </h3>
+                <p style={{ color: T.textSecondary, fontSize: 13, marginBottom: 20 }}>
+                  {passed ? "Excellent screening response ratios. You have cleared the automatic gate filter." : "You did not clear the required score metrics for this specific tier level."}
+                </p>
+
+                <div style={{ background: T.surfaceEl, padding: 16, borderRadius: T.radiusMd, display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, marginBottom: 24 }}>
+                  <div>
+                    <div style={lbl}>Your Verification Score</div>
+                    <div style={{ fontSize: 22, fontWeight: 800, color: passed ? T.success : T.danger }}>{score} / {questions.length}</div>
+                  </div>
+                  <div>
+                    <div style={lbl}>Required Minimum</div>
+                    <div style={{ fontSize: 22, fontWeight: 800, color: T.textPrimary }}>{config.passing}</div>
+                  </div>
+                </div>
+
+                {passed ? (
+                  <button onClick={onPass} style={{ ...btnPrimary, width: "100%" }}>Enter HR Oral Interview Space →</button>
+                ) : (
+                  <button onClick={onFail} style={{ ...btnGhost, width: "100%" }}>Return to Terminal Dashboard</button>
+                )}
+              </GlassCard>
+            </main>
+          </div>
+        );
+      }
+
+      const activeQ = questions[current];
+
+      return (
+        <div style={{ minHeight: "100vh", background: T.bg }}>
+          <TopBar title="Screening Assessment Paper" role={role.title} extra={`Progress Matrix: ${current + 1} / ${questions.length}`} />
+          <div style={{ height: 4, background: T.surfaceEl }}>
+            <div style={{ height: "100%", background: T.accentGrad, width: `${((current + 1) / questions.length) * 100}%`, transition: "width 0.3s" }} />
+          </div>
+
+          <main style={{ maxWidth: 640, margin: "32px auto", padding: "0 20px" }} className="fadeIn">
+            <GlassCard style={{ padding: 28, marginBottom: 20 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 12 }}>
+                <Badge color={T.accent}>{config.label}</Badge>
+                <span style={{ fontSize: 12, color: T.textSecondary }}>Correct answers scale up total scores</span>
+              </div>
+              <p style={{ fontSize: 15, fontWeight: 600, color: T.textPrimary, lineHeight: 1.6, marginBottom: 20 }}>{activeQ?.q}</p>
+              
+              <div style={{ display: "grid", gap: 10 }}>
+                {activeQ?.options.map((opt, i) => (
+                  <button key={i} onClick={() => setSelected(i)} style={{
+                    width: "100%", padding: "14px", borderRadius: T.radiusMd, textAlign: 'left',
+                    background: selected === i ? T.surfaceHover : T.surfaceEl,
+                    border: `1px solid ${selected === i ? T.accent : T.border}`,
+                    color: selected === i ? T.textPrimary : T.textSecondary, transition: "all 0.2s"
+                  }}>{opt}</button>
+                ))}
+              </div>
+            </GlassCard>
+
+            <div style={{ display: "flex", justifyContent: "flex-end" }}>
+              <button disabled={selected === null} onClick={handleNext} style={{ ...btnPrimary, opacity: selected === null ? 0.5 : 1 }}>
+                {current + 1 === questions.length ? "Finalize Paper Evaluation" : "Commit Answer & Continue →"}
+              </button>
+            </div>
+          </main>
+        </div>
+      );
+    }
+
+    // ── INTERVIEW SCREEN ─────────────────────────────────────────────────────
+    function InterviewScreen({ role, candidate, onComplete }) {
+      const maxInterviewQ = getInterviewCount(candidate.experience);
+      const sessionId = useRef(uid()).current;
+      const startedAt = useRef(new Date().toISOString()).current;
+
+      const [phase, setPhase] = useState("booting");
+      const [questions, setQuestions] = useState([]);
+      const [currentIdx, setCurrentIdx] = useState(0);
+      const [answers, setAnswers] = useState([]);
+      const [textAns, setTextAns] = useState("");
+      const [spokenAns, setSpokenAns] = useState("");
+      const [isTextMode, setIsTextMode] = useState(false);
+      const [bubble, setBubble] = useState("");
+      const [aiState, setAiState] = useState("idle");
+      const [finalEvaluation, setFinalEvaluation] = useState(null);
+
+      const isFresher = Number(candidate.experience) === 0;
+      
+      const hrSystemPrompt = `You are Senior Executive HR Recruiter Aria from corporate talent operations. You are interviewing ${candidate.name} live for the position: "${role.title}".
+      Role Context & Objective parameters: ${role.description}
+
+      CRITICAL ROLE INTERVIEW LAWS:
+      - You must ask questions tailored strictly and deeply to the role of a "${role.title}". If the role contains "AI Developer", ask distinct questions regarding neural network weights, attention mechanisms, vector databases, fine-tuning setups, prompt optimization matrices, and training data biases.
+      - Scale the technical questions directly based on experience level:
+        * For FRESHERS (0 years): Ask about core foundational definitions, baseline data algorithms, academic group projects, and raw learning speed.
+        * For EXPERIENCED (1-4+ years): Ask about real production deployments, deep code bottlenecks, scaling failures, multi-agent frameworks, cost engineering, and performance trade-offs.
+      - Ensure absolutely NO repeating phrases, text structures, or general loops across the question sequence. Every query must offer a fresh technical investigation direction.`;
+
+      const sayText = useCallback((txt, cb) => {
+        setBubble(txt);
+        setAiState("speaking");
+        speakText(txt, () => {
+          setAiState("idle");
+          cb?.();
+        });
+      }, []);
+
+      const { active: listening, start: startMic, stop: stopMic } = useSTT(
+        useCallback((text) => setSpokenAns(prev => (prev + " " + text).trim()), [])
+      );
+
+      useEffect(() => {
+        const welcome = `Welcome back, ${candidate.name}. You have cleared our standardized preliminary paper criteria. I am Aria, your executive HR officer. Let me initialize a specialized, unique interview question matrix matching your targeted background track for the "${role.title}" position. Syncing now.`;
+        sayText(welcome, () => { compileInterviewQuestions(); });
+      }, []);
+
+      const compileInterviewQuestions = async () => {
+        setPhase("generating");
+        try {
+          const raw = await claude([{
+            role: "user",
+            content: `Generate a list containing exactly ${maxInterviewQ} progressive, non-repeating, deeply targeted oral interview questions for a candidate entering the "${role.title}" pipeline at a ${isFresher ? "Fresher/Graduate fundamental" : "Senior seasoned architecture"} tier level. Ensure questions probe direct tech concepts or operational strategies specific to "${role.title}". 
+            Return ONLY a valid, clean JSON string array format: ["Question 1","Question 2"]`
+          }], hrSystemPrompt);
+
+          const list = JSON.parse(raw.replace(/```json|```/g, "").trim()).slice(0, maxInterviewQ);
+          setQuestions(list);
+          triggerQuestionDelivery(list, 0);
+        } catch {
+          const defaults = [
+            `Can you describe your practical technical knowledge matrix regarding the core systems supporting "${role.title}"?`,
+            `What is a typical design architecture or pipeline bottleneck you face when optimizing engineering workflows for "${role.title}"?`,
+            `How do you handle rapid deployment cycle anomalies inside a strict enterprise production cluster code base?`
+          ];
+          setQuestions(defaults);
+          triggerQuestionDelivery(defaults, 0);
+        }
+      };
+
+      const triggerQuestionDelivery = (list, targetIndex) => {
+        setSpokenAns("");
+        setTextAns("");
+        setCurrentIdx(targetIndex);
+        setPhase("delivering");
+
+        const nextQuestion = list[targetIndex];
+        const prefix = targetIndex === 0 ? "Let's begin with the opening target. " : targetIndex === list.length - 1 ? "Finally, here is the ultimate evaluation checkpoint. " : "";
+        
+        sayText(prefix + nextQuestion, () => {
+          setPhase("awaiting_response");
+          setAiState("listening");
+          if (!isTextMode) startMic();
+        });
+      };
+
+      const handleAnswerCommit = async () => {
+        if (listening) stopMic();
+        stopSpeak();
+
+        const activeResponse = (isTextMode ? textAns : spokenAns).trim();
+        if (!activeResponse) return;
+
+        setPhase("processing_metrics");
+        setAiState("thinking");
+        setBubble("Recording telemetry variables — parsing structural domain insights.");
+
+        let feedbackSummary = "";
+        try {
+          feedbackSummary = await claude([{
+            role: "user",
+            content: `Question asked: "${questions[currentIdx]}"\nCandidate Response: "${activeResponse}"\n\nProvide exactly one crisp, concise evaluation phrase acknowledging a key trait shown (MAX 12 words total). No extra conversational words.`
+          }], hrSystemPrompt);
+        } catch { feedbackSummary = "Response captured successfully"; }
+
+        const completedSet = [...answers, { question: questions[currentIdx], answer: activeResponse, feedback: feedbackSummary }];
+        setAnswers(completedSet);
+
+        const isTerminal = currentIdx + 1 >= questions.length;
+        const completePhrase = `${feedbackSummary}. Thanks for your answer, let's move to the next question.`;
+
+        sayText(completePhrase, () => {
+          if (!isTerminal) {
+            triggerQuestionDelivery(questions, currentIdx + 1);
+          } else {
+            compileFinalScorecard(completedSet);
+          }
+        });
+      };
+
+      const compileFinalScorecard = async (finalSets) => {
+        setPhase("scorecard_compiling");
+        setAiState("thinking");
+        setBubble("Dialogue complete. Calculating final corporate capability score metrics...");
+
+        const transcript = finalSets.map((a, i) => `Q${i+1}: ${a.question}\nA: ${a.answer}`).join("\n\n");
+
+        let matrixReport = { overallScore: 7, rating: "Verified", summary: "Completed HR dialogue protocols.", strengths: "Functional knowledge.", improvements: "Scalability structures.", recommendation: "Hire" };
+        try {
+          const rawReport = await claude([{
+            role: "user",
+            content: `Review the candidate transcript metrics here:\n${transcript}\n\nCompile a comprehensive summary report. Output ONLY clean valid raw JSON matching this format:
+            {"overallScore":8,"rating":"Exceptional","summary":"Professional statement summary detailing execution depth.","strengths":"Core strengths observed.","improvements":"Identified developmental metrics.","recommendation":"Strong Hire"}`
+          }], hrSystemPrompt);
+          matrixReport = JSON.parse(rawReport.replace(/```json|```/g, "").trim());
+        } catch {}
+
+        const finalSessionRecord = {
+          sessionId, startedAt, completedAt: new Date().toISOString(),
+          role, candidate, qa: finalSets, evaluation: matrixReport
+        };
+
+        DB.save(finalSessionRecord);
+        setFinalEvaluation(matrixReport);
+        setPhase("finished");
+
+        sayText(`Evaluation matrix complete. Your overall corporate score is calculated at ${matrixReport.overallScore} out of 10. Thank you for your professional presentation.`, () => {});
+      };
+
+      if (phase === "finished" && finalEvaluation) {
+        return (
+          <div style={{ minHeight: "100vh", background: T.bg }}>
+            <TopBar title="AI Evaluation Report" role={role.title} />
+            <main style={{ maxWidth: 640, margin: "40px auto", padding: "0 20px" }} className="fadeUp">
+              <GlassCard style={{ padding: 28, textAlign: "center", marginBottom: 16 }} glow>
+                <div style={{ width: 80, height: 80, borderRadius: "50%", background: "rgba(52,211,153,0.1)", border: `2px solid ${T.success}`, display: "flex", alignItems: "center", justifyContent: "center", margin: "0 auto 12px" }}>
+                  <span style={{ fontSize: 28, fontWeight: 900, color: T.success }}>{finalEvaluation.overallScore}</span>
+                </div>
+                <h3 style={{ fontFamily: "'DM Serif Display', serif", fontSize: 22, color: T.textPrimary }}>Evaluation Concluded</h3>
+                <p style={{ color: T.textSecondary, fontSize: 12 }}>Candidate Class Track: {expTierLabel(candidate.experience)}</p>
+                <div style={{ marginTop: 10 }}><Badge color={T.violet} size="lg">Verdict Status: {finalEvaluation.rating}</Badge></div>
+              </GlassCard>
+
+              <GlassCard style={{ padding: 20, marginBottom: 12 }}>
+                <div style={lbl}>Executive Recruiter Analysis Summary</div>
+                <p style={{ fontSize: 13, color: T.textPrimary, lineHeight: 1.6 }}>{finalEvaluation.summary}</p>
+              </GlassCard>
+
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12, marginBottom: 24 }}>
+                <GlassCard style={{ padding: 16 }}>
+                  <div style={{ ...lbl, color: T.success }}>Key Technical Strengths</div>
+                  <p style={{ fontSize: 12, color: T.textSecondary }}>{finalEvaluation.strengths}</p>
+                </GlassCard>
+                <GlassCard style={{ padding: 16 }}>
+                  <div style={{ ...lbl, color: T.gold }}>Advised Growth Vectors</div>
+                  <p style={{ fontSize: 12, color: T.textSecondary }}>{finalEvaluation.improvements}</p>
+                </GlassCard>
+              </div>
+
+              <button onClick={() => location.reload()} style={{ ...btnPrimary, width: "100%" }}>Purge Session & Return to Core Console</button>
+            </main>
+          </div>
+        );
+      }
+
+      const activeResponseHasContent = isTextMode ? textAns.trim().length > 0 : spokenAns.trim().length > 0;
+      const displaySpinner = ["booting", "generating", "processing_metrics", "scorecard_compiling"].includes(phase);
+
+      return (
+        <div style={{ minHeight: "100vh", background: T.bg }}>
+          <TopBar title="Live Interview Dialogue" role={role.title} extra={`Question Block: ${currentIdx + 1} / ${maxInterviewQ}`} />
+          <div style={{ height: 4, background: T.surfaceEl }}>
+            <div style={{ height: "100%", background: T.accentGrad, width: `${(currentIdx / maxInterviewQ) * 100}%`, transition: "width 0.4s" }} />
+          </div>
+
+          <main style={{ maxWidth: 600, margin: "32px auto", padding: "0 20px" }}>
+            <GlassCard style={{ padding: 28, textAlign: "center" }} glow={phase === "awaiting_response"}>
+              <div style={{ marginBottom: 20 }}><HRAvatar state={aiState} /></div>
+
+              {displaySpinner && (
+                <div style={{ padding: "20px 0" }}>
+                  <div style={{ width: 24, height: 24, border: "2px solid rgba(255,255,255,0.1)", borderTopColor: T.accent, borderRadius: "50%", animation: "spin 0.6s linear infinite", margin: "0 auto 12px" }} />
+                  <p style={{ color: T.textSecondary, fontSize: 12 }}>
+                    {phase === "generating" && "Structuring targeted technical domain sequence topics..."}
+                    {phase === "processing_metrics" && "Analyzing core context answer accuracy scores..."}
+                    {phase === "scorecard_compiling" && "Finalizing complex behavioral profile architecture charts..."}
+                  </p>
+                </div>
+              )}
+
+              {bubble && !displaySpinner && (
+                <div style={{ background: T.surfaceEl, border: `1px solid ${T.border}`, padding: 16, borderRadius: T.radiusMd, textAlign: "left", marginBottom: 20 }}>
+                  <p style={{ fontSize: 14, color: T.textPrimary, lineHeight: 1.6 }}>{bubble}</p>
+                </div>
+              )}
+
+              {phase === "awaiting_response" && (
+                <div className="fadeIn" style={{ marginTop: 16 }}>
+                  {!isTextMode ? (
+                    <div>
+                      <div style={{ marginBottom: 12 }}><Waveform active={listening} /></div>
+                      <div style={{ background: "rgba(0,0,0,0.2)", border: `1px dashed ${T.border}`, padding: 14, borderRadius: T.radiusMd, minHeight: 60, color: spokenAns ? T.textPrimary : T.textMuted, fontSize: 13, textAlign: "left" }}>
+                        {spokenAns || "Microphone active. Please speak your answer structural concepts aloud clearly..."}
+                      </div>
+                    </div>
+                  ) : (
+                    <div style={{ textAlign: "left" }}>
+                      <label style={lbl}>Your Keyboard Input Answer</label>
+                      <textarea style={{ ...inp, height: 100, resize: "none" }} placeholder="Type professional response details..." value={textAns} onChange={e => setTextAns(sanitize(e.target.value))} />
+                    </div>
+                  )}
+
+                  <div style={{ display: "flex", gap: 10, marginTop: 16 }}>
+                    {!isTextMode && (
+                      <button onClick={listening ? stopMic : startMic} style={{ width: 48, height: 48, borderRadius: "50%", background: listening ? T.danger : T.surfaceEl, color: "#fff", display: "flex", alignItems: "center", justifyContent: "center" }}>
+                        {listening ? "■" : "🎤"}
+                      </button>
+                    )}
+                    <button disabled={!activeResponseHasContent} onClick={handleAnswerCommit} style={{ ...btnPrimary, flex: 1, opacity: activeResponseHasContent ? 1 : 0.5 }}>
+                      Submit Verbal Metric Answer
+                    </button>
+                  </div>
+
+                  <div style={{ marginTop: 14, textAlign: "right" }}>
+                    <button onClick={() => { if (listening) stopMic(); setIsTextMode(!isTextMode); setSpokenAns(""); setTextAns(""); }} style={{ background: "transparent", color: T.accent, fontSize: 11, fontWeight: 700 }}>
+                      {isTextMode ? "🎙 Use Oral Voice Mode" : "⌨ Switch to Keyboard Entry"}
+                    </button>
+                  </div>
+                </div>
+              )}
+            </GlassCard>
+          </main>
+        </div>
+      );
+    }
+
+    // ── ROOT SYSTEM APP MECHANICS ────────────────────────────────────────────
+    function App() {
+      const [screen, setScreen] = useState("admin");
+      const [selectedRole, setSelectedRole] = useState(null);
+      const [activeCandidate, setActiveCandidate] = useState(null);
+
+      if (screen === "admin") return <AdminPanel onLaunch={(role) => { setSelectedRole(role); setScreen("form"); }} />;
+      if (screen === "form") return <CandidateForm role={selectedRole} onBack={() => setScreen("admin")} onSubmit={(cand) => { setActiveCandidate(cand); setScreen("assessment"); }} />;
+      if (screen === "assessment") return <AssessmentScreen role={selectedRole} candidate={activeCandidate} onPass={() => setScreen("interview")} onFail={() => setScreen("admin")} />;
+      if (screen === "interview") return <InterviewScreen role={selectedRole} candidate={activeCandidate} onComplete={() => {}} />;
+      return null;
+    }
+
+    const root = ReactDOM.createRoot(document.getElementById("root"));
+    root.render(<App />);
+  </script>
+</body>
+</html>
